@@ -347,7 +347,7 @@ pub(crate) fn decrypt_kdbx3_with_limits(
         block_index += 1;
     }
 
-    let xml = compression.decompress(&buf)?;
+    let xml = compression.decompress(&buf, limits.max_decompressed_bytes)?;
 
     Ok((config, inner_decryptor, xml))
 }

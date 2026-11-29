@@ -36,6 +36,9 @@ pub struct OpenLimits {
 
     /// Maximum AES-KDF rounds (default: 10,000,000).
     pub max_aes_kdf_rounds: u64,
+
+    /// Maximum decompressed payload size in bytes (default: 64 MiB).
+    pub max_decompressed_bytes: usize,
 }
 
 impl Default for OpenLimits {
@@ -45,6 +48,7 @@ impl Default for OpenLimits {
             max_argon2_iterations: 64,
             max_argon2_parallelism: 16,
             max_aes_kdf_rounds: 10_000_000,
+            max_decompressed_bytes: 64 * 1024 * 1024,
         }
     }
 }
@@ -138,6 +142,13 @@ pub enum ResourceLimitError {
         requested: u64,
         /// Configured ceiling.
         limit: u64,
+    },
+
+    /// Decompressed payload size exceeds the configured ceiling.
+    #[error("Decompressed payload exceeds limit ({limit} bytes)")]
+    DecompressedSizeExceeded {
+        /// Configured ceiling in bytes.
+        limit: usize,
     },
 }
 

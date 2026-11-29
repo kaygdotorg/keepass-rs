@@ -134,7 +134,7 @@ pub(crate) fn decrypt_kdbx4_with_limits(
     let payload = outer_header
         .compression_config
         .get_compression()
-        .decompress(&payload_compressed)?;
+        .decompress(&payload_compressed, limits.max_decompressed_bytes)?;
 
     // KDBX4 has inner header, too - parse it
     let (header_attachments, inner_header, body_start) = parse_inner_header(&payload)

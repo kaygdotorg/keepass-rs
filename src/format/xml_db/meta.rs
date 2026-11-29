@@ -227,7 +227,18 @@ impl Binary {
 
         // A self-closing element carries no gzip stream even when marked Compressed.
         if self.compressed.unwrap_or(false) && !data.is_empty() {
-            data = crate::compression::GZipCompression.decompress(&data)?;
+            let max_bytes = crate::config::OpenLimits::default().max_decompressed_bytes;
+            data = crate::compression::GZipCompression
+                .decompress(&data, max_bytes)
+                .map_err(|err| match err {
+                    crate::compression::DecompressError::Io(io) => io,
+                    crate::compression::DecompressError::LimitExceeded { limit } => {
+                        std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            format!("decompressed attachment exceeds limit ({limit} bytes)"),
+                        )
+                    }
+                })?;
         }
 
         let data = if protected {
