@@ -1,0 +1,25 @@
+[package]
+name = "keepass-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+
+[dependencies.keepass]
+path = ".."
+features = ["save_kdbx4"]
+
+[[bin]]
+name = "parse_database"
+path = "fuzz_targets/parse_database.rs"
+test = false
+doc = false
+bench = false
+
+[workspace]
+members = ["."]
