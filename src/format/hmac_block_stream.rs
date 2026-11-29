@@ -16,14 +16,16 @@ pub(crate) fn read_hmac_block_stream(
 
     let mut pos = 0;
     let mut block_index: u64 = 0;
+    let mut terminated = false;
 
     while pos < data.len() {
-        let hmac = data.get(pos..(pos + 32)).ok_or(BlockStreamError::Eof)?;
-        let size_bytes = data.get((pos + 32)..(pos + 36)).ok_or(BlockStreamError::Eof)?;
+        let hmac_end = pos.checked_add(32).ok_or(BlockStreamError::Eof)?;
+        let size_end = pos.checked_add(36).ok_or(BlockStreamError::Eof)?;
+        let hmac = data.get(pos..hmac_end).ok_or(BlockStreamError::Eof)?;
+        let size_bytes = data.get(hmac_end..size_end).ok_or(BlockStreamError::Eof)?;
         let size = LittleEndian::read_u32(size_bytes) as usize;
-        let block = data
-            .get((pos + 36)..(pos + 36 + size))
-            .ok_or(BlockStreamError::Eof)?;
+        let block_end = size_end.checked_add(size).ok_or(BlockStreamError::Eof)?;
+        let block = data.get(size_end..block_end).ok_or(BlockStreamError::Eof)?;
 
         // verify block hmac
         let hmac_block_key = get_hmac_block_key(block_index, key);
@@ -39,14 +41,19 @@ pub(crate) fn read_hmac_block_stream(
             return Err(BlockStreamError::BlockHashMismatch { block_index });
         }
 
-        pos += 36 + size;
+        pos = block_end;
         block_index += 1;
 
         if size == 0 {
+            terminated = true;
             break;
         }
 
         out.extend_from_slice(block);
+    }
+
+    if !terminated {
+        return Err(BlockStreamError::Eof);
     }
 
     Ok(out)
@@ -125,4 +132,28 @@ pub enum BlockStreamError {
     /// data may be incomplete or corrupted.
     #[error("unexpected end of file")]
     Eof,
+}
+
+#[cfg(all(test, feature = "save_kdbx4"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_terminating_block_returns_eof() {
+        let key = GenericArray::<u8, U64>::from([0x42u8; 64]);
+        let payload = b"hello kdbx4 hmac block stream";
+        let stream = write_hmac_block_stream(payload, &key);
+
+        assert_eq!(read_hmac_block_stream(&stream, &key).unwrap(), payload);
+
+        // Strip the 36-byte terminating empty block (32-byte HMAC + 4-byte zero length).
+        let truncated = &stream[..stream.len() - 36];
+        assert!(matches!(
+            read_hmac_block_stream(truncated, &key),
+            Err(BlockStreamError::Eof)
+        ));
+
+        // An empty stream without a terminating block must also fail.
+        assert!(matches!(read_hmac_block_stream(&[], &key), Err(BlockStreamError::Eof)));
+    }
 }
