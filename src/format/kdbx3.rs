@@ -9,7 +9,7 @@ use crate::{
 use byteorder::{ByteOrder, LittleEndian};
 use thiserror::Error;
 
-use std::convert::TryFrom;
+use std::convert::{TryFrom, TryInto};
 
 #[derive(Debug)]
 struct KDBX3Header {
@@ -56,16 +56,21 @@ fn parse_outer_header(data: &[u8]) -> Result<KDBX3Header, Kdbx3OuterHeaderError>
 
         let entry_type = *data.get(pos).ok_or(Kdbx3OuterHeaderError::UnexpectedEof)?;
 
+        let len_start = pos.checked_add(1).ok_or(Kdbx3OuterHeaderError::UnexpectedEof)?;
+        let len_end = pos.checked_add(3).ok_or(Kdbx3OuterHeaderError::UnexpectedEof)?;
         let entry_length = data
-            .get((pos + 1)..(pos + 3))
+            .get(len_start..len_end)
             .ok_or(Kdbx3OuterHeaderError::UnexpectedEof)?;
         let entry_length: usize = LittleEndian::read_u16(entry_length) as usize;
 
+        let buf_end = len_end
+            .checked_add(entry_length)
+            .ok_or(Kdbx3OuterHeaderError::UnexpectedEof)?;
         let entry_buffer = data
-            .get((pos + 3)..(pos + 3 + entry_length))
+            .get(len_end..buf_end)
             .ok_or(Kdbx3OuterHeaderError::UnexpectedEof)?;
 
-        pos += 3 + entry_length;
+        pos = buf_end;
 
         match entry_type {
             // END - finished parsing header
@@ -84,7 +89,14 @@ fn parse_outer_header(data: &[u8]) -> Result<KDBX3Header, Kdbx3OuterHeaderError>
 
             // COMPRESSIONFLAGS - first byte determines compression of payload
             3 => {
-                compression = Some(CompressionConfig::try_from(LittleEndian::read_u32(entry_buffer))?);
+                let bytes: [u8; 4] = entry_buffer.try_into().map_err(|_| {
+                    Kdbx3OuterHeaderError::InvalidFieldLength {
+                        entry_type,
+                        expected: 4,
+                        actual: entry_buffer.len(),
+                    }
+                })?;
+                compression = Some(CompressionConfig::try_from(u32::from_le_bytes(bytes))?);
             }
 
             // MASTERSEED - Master seed for deriving the master key
@@ -94,7 +106,16 @@ fn parse_outer_header(data: &[u8]) -> Result<KDBX3Header, Kdbx3OuterHeaderError>
             5 => transform_seed = Some(entry_buffer.to_vec()),
 
             // TRANSFORMROUNDS - Number of rounds used in derivation of transformed key
-            6 => transform_rounds = Some(LittleEndian::read_u64(entry_buffer)),
+            6 => {
+                let bytes: [u8; 8] = entry_buffer.try_into().map_err(|_| {
+                    Kdbx3OuterHeaderError::InvalidFieldLength {
+                        entry_type,
+                        expected: 8,
+                        actual: entry_buffer.len(),
+                    }
+                })?;
+                transform_rounds = Some(u64::from_le_bytes(bytes));
+            }
 
             // ENCRYPTIONIV - Initialization Vector for decrypting the payload
             7 => outer_iv = Some(entry_buffer.to_vec()),
@@ -108,7 +129,14 @@ fn parse_outer_header(data: &[u8]) -> Result<KDBX3Header, Kdbx3OuterHeaderError>
             // INNERRANDOMSTREAMID - specifies which cipher suite
             //                       to use for decrypting the inner protected values
             10 => {
-                inner_cipher = Some(InnerCipherConfig::try_from(LittleEndian::read_u32(entry_buffer))?);
+                let bytes: [u8; 4] = entry_buffer.try_into().map_err(|_| {
+                    Kdbx3OuterHeaderError::InvalidFieldLength {
+                        entry_type,
+                        expected: 4,
+                        actual: entry_buffer.len(),
+                    }
+                })?;
+                inner_cipher = Some(InnerCipherConfig::try_from(u32::from_le_bytes(bytes))?);
             }
 
             _ => {
@@ -176,6 +204,17 @@ pub enum Kdbx3OuterHeaderError {
     /// The outer header is missing a required entry
     #[error("Outer header is missing {0}")]
     IncompleteOuterHeader(&'static str),
+
+    /// An outer header entry had an unexpected byte length
+    #[error("Invalid length for KDBX3 outer header entry {entry_type}: expected {expected} bytes, got {actual}")]
+    InvalidFieldLength {
+        /// The outer header entry type identifier
+        entry_type: u8,
+        /// The required byte length for this entry
+        expected: usize,
+        /// The actual byte length present in the input
+        actual: usize,
+    },
 
     /// Encountered an unexpected end of file while reading the outer header
     #[error("Unexpected end of file while reading outer header")]
