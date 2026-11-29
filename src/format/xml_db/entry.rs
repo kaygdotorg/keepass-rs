@@ -19,7 +19,7 @@ use crate::{
     },
 };
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Serialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct Entry {
     #[serde(rename = "UUID")]
@@ -76,6 +76,134 @@ pub struct Entry {
 
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub previous_parent_group: Option<UUID>,
+
+    /// Number of `<String>` fields that appeared before `<History>` in XML document order,
+    /// so protected values are decrypted in exact inner-stream order.
+    #[serde(skip)]
+    pub history_string_split: Option<usize>,
+}
+
+// Custom Deserialize so repeated <String> and <Binary> elements can appear in any order
+// (for example, separated by <AutoType> or <History>, as emitted by pykeepass and accepted
+// by KeePassXC).
+impl<'de> Deserialize<'de> for Entry {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        struct OptFromStr<T: std::str::FromStr>(#[serde(with = "cs_opt_fromstr")] Option<T>)
+        where
+            T::Err: std::fmt::Display;
+
+        #[derive(Deserialize)]
+        struct OptColor(#[serde(with = "cs_opt_string")] Option<Color>);
+
+        #[derive(Deserialize)]
+        struct OptPlainString(#[serde(with = "cs_opt_string")] Option<String>);
+
+        #[derive(Deserialize)]
+        struct OptBool(#[serde(with = "cs_opt_bool")] Option<bool>);
+
+        struct EntryVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for EntryVisitor {
+            type Value = Entry;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a KDBX Entry element")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut uuid: Option<UUID> = None;
+                let mut icon_id: Option<usize> = None;
+                let mut custom_icon_uuid: Option<UUID> = None;
+                let mut foreground_color: Option<Color> = None;
+                let mut background_color: Option<Color> = None;
+                let mut override_url: Option<String> = None;
+                let mut tags: Option<String> = None;
+                let mut times: Option<Times> = None;
+                let mut string_fields: Vec<StringField> = Vec::new();
+                let mut binary_fields: Vec<BinaryField> = Vec::new();
+                let mut auto_type: Option<AutoType> = None;
+                let mut history: Option<History> = None;
+                let mut history_string_split: Option<usize> = None;
+                let mut custom_data: Option<CustomData> = None;
+                let mut quality_check: Option<bool> = None;
+                let mut previous_parent_group: Option<UUID> = None;
+
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "UUID" => uuid = Some(map.next_value()?),
+                        "IconID" => icon_id = map.next_value::<OptFromStr<usize>>()?.0,
+                        "CustomIconUUID" => custom_icon_uuid = map.next_value()?,
+                        "ForegroundColor" => foreground_color = map.next_value::<OptColor>()?.0,
+                        "BackgroundColor" => background_color = map.next_value::<OptColor>()?.0,
+                        "OverrideURL" => override_url = map.next_value::<OptPlainString>()?.0,
+                        "Tags" => tags = map.next_value::<OptPlainString>()?.0,
+                        "Times" => times = map.next_value()?,
+                        "String" => string_fields.push(map.next_value()?),
+                        "Binary" => binary_fields.push(map.next_value()?),
+                        "AutoType" => auto_type = map.next_value()?,
+                        "History" => {
+                            history_string_split = Some(string_fields.len());
+                            history = map.next_value()?;
+                        }
+                        "CustomData" => custom_data = map.next_value()?,
+                        "QualityCheck" => quality_check = map.next_value::<OptBool>()?.0,
+                        "PreviousParentGroup" => previous_parent_group = map.next_value()?,
+                        _ => {
+                            let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+
+                let uuid = uuid.ok_or_else(|| serde::de::Error::missing_field("UUID"))?;
+
+                Ok(Entry {
+                    uuid,
+                    icon_id,
+                    custom_icon_uuid,
+                    foreground_color,
+                    background_color,
+                    override_url,
+                    tags,
+                    times,
+                    string_fields,
+                    binary_fields,
+                    auto_type,
+                    history,
+                    custom_data,
+                    quality_check,
+                    previous_parent_group,
+                    history_string_split,
+                })
+            }
+        }
+
+        const FIELDS: &[&str] = &[
+            "UUID",
+            "IconID",
+            "CustomIconUUID",
+            "ForegroundColor",
+            "BackgroundColor",
+            "OverrideURL",
+            "Tags",
+            "Times",
+            "String",
+            "Binary",
+            "AutoType",
+            "History",
+            "CustomData",
+            "QualityCheck",
+            "PreviousParentGroup",
+        ];
+
+        deserializer.deserialize_struct("Entry", FIELDS, EntryVisitor)
+    }
 }
 
 impl Entry {
@@ -102,7 +230,13 @@ impl Entry {
 
         target.times = self.times.map(|t| t.into()).unwrap_or_default();
 
-        for field in self.string_fields {
+        let split = self
+            .history_string_split
+            .unwrap_or(self.string_fields.len())
+            .min(self.string_fields.len());
+        let mut string_fields = self.string_fields.into_iter();
+
+        for field in string_fields.by_ref().take(split) {
             let fval = field.value.value.unwrap_or_default();
             let value = if field.value.protected {
                 let fval = base64_engine::STANDARD.decode(fval)?;
@@ -141,6 +275,20 @@ impl Entry {
                 let historical = EntryMut::new_historical(target.database_mut(), id, Some(i));
                 e.xml_to_db_handle(historical, attachments, custom_icons, inner_decryptor)?;
             }
+        }
+
+        for field in string_fields {
+            let fval = field.value.value.unwrap_or_default();
+            let value = if field.value.protected {
+                let fval = base64_engine::STANDARD.decode(fval)?;
+                let fval = inner_decryptor.decrypt(&fval)?;
+                let fval = String::from_utf8_lossy(&fval).to_string();
+
+                crate::db::Value::protected(fval)
+            } else {
+                crate::db::Value::unprotected(fval)
+            };
+            target.fields.insert(field.key, value);
         }
 
         if let Some(cd) = self.custom_data {
@@ -230,6 +378,7 @@ impl Entry {
             custom_data,
             quality_check: Some(db.quality_check),
             previous_parent_group: db.previous_parent_group.map(|g| UUID(g.uuid())),
+            history_string_split: None,
         })
     }
 }
@@ -623,5 +772,50 @@ mod tests {
         assert!(deserialized.0.tags.is_none());
         assert!(deserialized.0.string_fields.is_empty());
         assert!(deserialized.0.binary_fields.is_empty());
+    }
+
+    #[test]
+    fn test_deserialize_entry_non_contiguous_string_and_binary_fields() {
+        let xml = r#"<Entry>
+            <UUID>AAECAwQFBgcICQoLDA0ODw==</UUID>
+            <String>
+                <Key>Title</Key>
+                <Value>Interleaved Entry</Value>
+            </String>
+            <Binary>
+                <Key>first.bin</Key>
+                <Value Ref="0"/>
+            </Binary>
+            <AutoType>
+                <Enabled>True</Enabled>
+            </AutoType>
+            <String>
+                <Key>Owner</Key>
+                <Value>team-1</Value>
+            </String>
+            <History>
+                <Entry>
+                    <UUID>AAECAwQFBgcICQoLDA0ODw==</UUID>
+                    <String><Key>Title</Key><Value>Old Title</Value></String>
+                    <AutoType><Enabled>True</Enabled></AutoType>
+                    <String><Key>Owner</Key><Value>team-0</Value></String>
+                </Entry>
+            </History>
+            <Binary>
+                <Key>second.bin</Key>
+                <Value Ref="1"/>
+            </Binary>
+        </Entry>"#;
+
+        let deserialized: Test<Entry> = quick_xml::de::from_str(xml).unwrap();
+        assert_eq!(deserialized.0.string_fields.len(), 2);
+        assert_eq!(deserialized.0.string_fields[0].key, "Title");
+        assert_eq!(deserialized.0.string_fields[1].key, "Owner");
+        assert_eq!(deserialized.0.binary_fields.len(), 2);
+        assert_eq!(deserialized.0.binary_fields[0].key, "first.bin");
+        assert_eq!(deserialized.0.binary_fields[1].key, "second.bin");
+        let hist = deserialized.0.history.expect("history present");
+        assert_eq!(hist.entries.len(), 1);
+        assert_eq!(hist.entries[0].string_fields.len(), 2);
     }
 }
