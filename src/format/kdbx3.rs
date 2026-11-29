@@ -1,5 +1,5 @@
 use crate::{
-    config::{CompressionConfig, DatabaseConfig, InnerCipherConfig, KdfConfig, OuterCipherConfig},
+    config::{CompressionConfig, DatabaseConfig, InnerCipherConfig, KdfConfig, OpenLimits, OuterCipherConfig},
     crypt::{calculate_sha256, ciphers::Cipher},
     db::{Database, DatabaseFormatError, DatabaseOpenError},
     format::DatabaseVersion,
@@ -222,8 +222,12 @@ pub enum Kdbx3OuterHeaderError {
 }
 
 /// Open, decrypt and parse a KeePass database from a source and a password
-pub(crate) fn parse_kdbx3(data: &[u8], db_key: &DatabaseKey) -> Result<Database, DatabaseOpenError> {
-    let (config, mut inner_decryptor, xml) = decrypt_kdbx3(data, db_key)?;
+pub(crate) fn parse_kdbx3_with_limits(
+    data: &[u8],
+    db_key: &DatabaseKey,
+    limits: OpenLimits,
+) -> Result<Database, DatabaseOpenError> {
+    let (config, mut inner_decryptor, xml) = decrypt_kdbx3_with_limits(data, db_key, limits)?;
 
     // Parse XML data blocks
     let mut db = crate::format::xml_db::parse_xml(&xml, &[], &mut *inner_decryptor)
@@ -236,13 +240,16 @@ pub(crate) fn parse_kdbx3(data: &[u8], db_key: &DatabaseKey) -> Result<Database,
 
 /// Open and decrypt a KeePass KDBX3 database from a source and a password
 #[allow(clippy::type_complexity)]
-pub(crate) fn decrypt_kdbx3(
+pub(crate) fn decrypt_kdbx3_with_limits(
     data: &[u8],
     db_key: &DatabaseKey,
+    limits: OpenLimits,
 ) -> Result<(DatabaseConfig, Box<dyn Cipher>, Vec<u8>), DatabaseOpenError> {
     let version = DatabaseVersion::parse(data)?;
     let header = parse_outer_header(data)
         .map_err(|e| DatabaseOpenError::Format(DatabaseFormatError::Kdbx3(Kdbx3OpenError::OuterHeader(e))))?;
+
+    limits.validate_kdf(&header.kdf_config)?;
 
     let inner_decryptor = header.inner_cipher.get_cipher(&header.protected_stream_key)?;
 

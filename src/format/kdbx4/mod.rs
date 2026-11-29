@@ -9,7 +9,9 @@ use crate::{
 
 #[cfg(feature = "save_kdbx4")]
 pub(crate) use crate::format::kdbx4::dump::dump_kdbx4;
-pub(crate) use crate::format::kdbx4::parse::{decrypt_kdbx4, parse_kdbx4};
+#[cfg(test)]
+pub(crate) use crate::format::kdbx4::parse::parse_kdbx4;
+pub(crate) use crate::format::kdbx4::parse::{decrypt_kdbx4_with_limits, parse_kdbx4_with_limits};
 
 pub use crate::format::kdbx4::parse::{Kdbx4InnerHeaderError, Kdbx4OpenError, Kdbx4OuterHeaderError};
 

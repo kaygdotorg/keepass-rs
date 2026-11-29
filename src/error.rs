@@ -1,7 +1,10 @@
 //! Error types that this crate can return
 
 pub use crate::{
-    config::{CompressionConfigError, InnerCipherConfigError, KdfConfigError, OuterCipherConfigError},
+    config::{
+        CompressionConfigError, InnerCipherConfigError, KdfConfigError, OuterCipherConfigError,
+        ResourceLimitError,
+    },
     crypt::CryptographyError,
     db::{
         CustomIconNotFoundError, DatabaseFormatError, DatabaseOpenError, DestinationGroupNotFoundError,

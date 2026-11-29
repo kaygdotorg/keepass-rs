@@ -6,7 +6,7 @@ use byteorder::{ByteOrder, LittleEndian};
 use thiserror::Error;
 
 use crate::{
-    config::{CompressionConfig, DatabaseConfig, InnerCipherConfig, KdfConfig, OuterCipherConfig},
+    config::{CompressionConfig, DatabaseConfig, InnerCipherConfig, KdfConfig, OpenLimits, OuterCipherConfig},
     crypt::{self, ciphers::Cipher},
     db::{Database, DatabaseFormatError, DatabaseOpenError, Value},
     format::{
@@ -25,9 +25,20 @@ use crate::{
 
 use super::KDBX4InnerHeader;
 
-/// Open, decrypt and parse a KeePass database from a source and key elements
+/// Open, decrypt and parse a KeePass database using default [`OpenLimits`].
+#[cfg(test)]
 pub(crate) fn parse_kdbx4(data: &[u8], db_key: &DatabaseKey) -> Result<Database, DatabaseOpenError> {
-    let (config, header_attachments, mut inner_decryptor, xml) = decrypt_kdbx4(data, db_key)?;
+    parse_kdbx4_with_limits(data, db_key, OpenLimits::default())
+}
+
+/// Open, decrypt and parse a KeePass database from a source and key elements
+pub(crate) fn parse_kdbx4_with_limits(
+    data: &[u8],
+    db_key: &DatabaseKey,
+    limits: OpenLimits,
+) -> Result<Database, DatabaseOpenError> {
+    let (config, header_attachments, mut inner_decryptor, xml) =
+        decrypt_kdbx4_with_limits(data, db_key, limits)?;
 
     let mut db = crate::format::xml_db::parse_xml(&xml, &header_attachments, &mut *inner_decryptor)
         .map_err(|e| DatabaseOpenError::Format(DatabaseFormatError::Kdbx4(Kdbx4OpenError::Xml(e))))?;
@@ -39,9 +50,10 @@ pub(crate) fn parse_kdbx4(data: &[u8], db_key: &DatabaseKey) -> Result<Database,
 
 /// Open and decrypt a KeePass KDBX4 database from a source and key elements
 #[allow(clippy::type_complexity)]
-pub(crate) fn decrypt_kdbx4(
+pub(crate) fn decrypt_kdbx4_with_limits(
     data: &[u8],
     db_key: &DatabaseKey,
+    limits: OpenLimits,
 ) -> Result<(DatabaseConfig, Vec<Value<Vec<u8>>>, Box<dyn Cipher>, Vec<u8>), DatabaseOpenError> {
     let version = DatabaseVersion::parse(data)?;
 
@@ -75,6 +87,9 @@ pub(crate) fn decrypt_kdbx4(
             Kdbx4OpenError::HeaderHashMismatch,
         )));
     }
+
+    // Enforce KDF bounds before executing key derivation.
+    limits.validate_kdf(&outer_header.kdf_config)?;
 
     #[cfg(feature = "challenge_response")]
     let db_key = db_key.clone().perform_challenge(&outer_header.kdf_seed)?;
@@ -469,14 +484,13 @@ mod header_bounds_tests {
         data.push(HEADER_END);
         data.extend_from_slice(&0u32.to_le_bytes());
 
-        let err = parse_outer_header(&data).unwrap_err();
         assert!(matches!(
-            err,
-            Kdbx4OuterHeaderError::InvalidFieldLength {
+            parse_outer_header(&data),
+            Err(Kdbx4OuterHeaderError::InvalidFieldLength {
                 entry_type: HEADER_COMPRESSION_ID,
                 expected: 4,
                 actual: 2,
-            }
+            })
         ));
     }
 
@@ -488,14 +502,74 @@ mod header_bounds_tests {
         inner.push(INNER_HEADER_END);
         inner.extend_from_slice(&0u32.to_le_bytes());
 
-        let err = parse_inner_header(&inner).unwrap_err();
         assert!(matches!(
-            err,
-            Kdbx4InnerHeaderError::InvalidFieldLength {
+            parse_inner_header(&inner),
+            Err(Kdbx4InnerHeaderError::InvalidFieldLength {
                 entry_type: INNER_HEADER_RANDOM_STREAM_ID,
                 expected: 4,
                 actual: 2,
-            }
+            })
+        ));
+    }
+
+    #[test]
+    fn kdf_limits_reject_excessive_params_before_derivation() {
+        let limits = OpenLimits::default();
+
+        let err = limits
+            .validate_kdf(&KdfConfig::Argon2id {
+                iterations: 2,
+                memory: 2 * 1024 * 1024 * 1024,
+                parallelism: 1,
+                version: argon2::Version::Version13,
+            })
+            .unwrap_err();
+        assert!(matches!(err, crate::config::ResourceLimitError::Argon2MemoryExceeded { .. }));
+
+        let err = limits
+            .validate_kdf(&KdfConfig::Argon2id {
+                iterations: 10_000_000,
+                memory: 1024 * 1024,
+                parallelism: 1,
+                version: argon2::Version::Version13,
+            })
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            crate::config::ResourceLimitError::Argon2IterationsExceeded { .. }
+        ));
+
+        let err = limits
+            .validate_kdf(&KdfConfig::Argon2 {
+                iterations: 2,
+                memory: 1024 * 1024,
+                parallelism: 128,
+                version: argon2::Version::Version13,
+            })
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            crate::config::ResourceLimitError::Argon2ParallelismExceeded { .. }
+        ));
+
+        let err = limits
+            .validate_kdf(&KdfConfig::Aes { rounds: 100_000_000 })
+            .unwrap_err();
+        assert!(matches!(err, crate::config::ResourceLimitError::AesKdfRoundsExceeded { .. }));
+
+        // Tighter custom mobile limit rejects a 64 MiB vault immediately.
+        let mobile = OpenLimits {
+            max_argon2_memory: 16 * 1024 * 1024,
+            ..OpenLimits::default()
+        };
+        assert!(matches!(
+            mobile.validate_kdf(&KdfConfig::Argon2id {
+                iterations: 2,
+                memory: 64 * 1024 * 1024,
+                parallelism: 2,
+                version: argon2::Version::Version13,
+            }),
+            Err(crate::config::ResourceLimitError::Argon2MemoryExceeded { .. })
         ));
     }
 }

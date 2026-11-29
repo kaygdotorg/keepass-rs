@@ -19,6 +19,128 @@ use crate::{
 
 pub use crate::format::variant_dictionary::{VariantDictionary, VariantDictionaryValue};
 
+/// Resource limits enforced while opening untrusted KDBX files.
+///
+/// Limits are checked before running key derivation so a hostile or corrupted
+/// outer header cannot trigger excessive memory allocation or CPU usage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OpenLimits {
+    /// Maximum Argon2 memory parameter in bytes (default: 128 MiB).
+    pub max_argon2_memory: u64,
+
+    /// Maximum Argon2 iterations parameter (default: 64).
+    pub max_argon2_iterations: u64,
+
+    /// Maximum Argon2 parallelism (lanes) parameter (default: 16).
+    pub max_argon2_parallelism: u32,
+
+    /// Maximum AES-KDF rounds (default: 10,000,000).
+    pub max_aes_kdf_rounds: u64,
+}
+
+impl Default for OpenLimits {
+    fn default() -> Self {
+        Self {
+            max_argon2_memory: 128 * 1024 * 1024,
+            max_argon2_iterations: 64,
+            max_argon2_parallelism: 16,
+            max_aes_kdf_rounds: 10_000_000,
+        }
+    }
+}
+
+impl OpenLimits {
+    /// Validate KDF parameters against these limits before deriving a key.
+    pub(crate) fn validate_kdf(&self, kdf: &KdfConfig) -> Result<(), ResourceLimitError> {
+        match kdf {
+            KdfConfig::Aes { rounds } => {
+                if *rounds > self.max_aes_kdf_rounds {
+                    return Err(ResourceLimitError::AesKdfRoundsExceeded {
+                        requested: *rounds,
+                        limit: self.max_aes_kdf_rounds,
+                    });
+                }
+            }
+            KdfConfig::Argon2 {
+                iterations,
+                memory,
+                parallelism,
+                ..
+            }
+            | KdfConfig::Argon2id {
+                iterations,
+                memory,
+                parallelism,
+                ..
+            } => {
+                let max_u32_kib_bytes = u64::from(u32::MAX) * 1024;
+                let mem_cap = self.max_argon2_memory.min(max_u32_kib_bytes);
+                if *memory > mem_cap {
+                    return Err(ResourceLimitError::Argon2MemoryExceeded {
+                        requested: *memory,
+                        limit: mem_cap,
+                    });
+                }
+                let iter_cap = self.max_argon2_iterations.min(u64::from(u32::MAX));
+                if *iterations > iter_cap {
+                    return Err(ResourceLimitError::Argon2IterationsExceeded {
+                        requested: *iterations,
+                        limit: iter_cap,
+                    });
+                }
+                if *parallelism > self.max_argon2_parallelism {
+                    return Err(ResourceLimitError::Argon2ParallelismExceeded {
+                        requested: *parallelism,
+                        limit: self.max_argon2_parallelism,
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Errors returned when a KDBX file requests resources above [`OpenLimits`].
+#[derive(Debug, Error, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ResourceLimitError {
+    /// Argon2 memory requirement exceeds the configured ceiling.
+    #[error("Argon2 memory request ({requested} bytes) exceeds limit ({limit} bytes)")]
+    Argon2MemoryExceeded {
+        /// Memory in bytes requested by the KDBX header.
+        requested: u64,
+        /// Configured ceiling in bytes.
+        limit: u64,
+    },
+
+    /// Argon2 iteration count exceeds the configured ceiling.
+    #[error("Argon2 iterations ({requested}) exceed limit ({limit})")]
+    Argon2IterationsExceeded {
+        /// Iterations requested by the KDBX header.
+        requested: u64,
+        /// Configured ceiling.
+        limit: u64,
+    },
+
+    /// Argon2 parallelism (lanes) exceeds the configured ceiling.
+    #[error("Argon2 parallelism ({requested}) exceeds limit ({limit})")]
+    Argon2ParallelismExceeded {
+        /// Lanes requested by the KDBX header.
+        requested: u32,
+        /// Configured ceiling.
+        limit: u32,
+    },
+
+    /// AES-KDF round count exceeds the configured ceiling.
+    #[error("AES-KDF rounds ({requested}) exceed limit ({limit})")]
+    AesKdfRoundsExceeded {
+        /// Rounds requested by the KDBX header.
+        requested: u64,
+        /// Configured ceiling.
+        limit: u64,
+    },
+}
+
 const _CIPHERSUITE_AES128: [u8; 16] = hex!("61ab05a1946441c38d743a563df8dd35");
 const CIPHERSUITE_AES256: [u8; 16] = hex!("31c1f2e6bf714350be5805216afc5aff");
 const CIPHERSUITE_TWOFISH: [u8; 16] = hex!("ad68f29f576f4bb9a36ad47af965346c");

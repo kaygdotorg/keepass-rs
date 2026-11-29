@@ -10,6 +10,7 @@ pub(crate) mod format;
 
 mod key;
 
+pub use self::config::OpenLimits;
 pub use self::db::Database;
 
 #[cfg(feature = "challenge_response")]

@@ -1,40 +1,67 @@
 use thiserror::Error;
 
 use crate::{
-    config::DatabaseVersion,
+    config::{DatabaseVersion, OpenLimits},
     db::Database,
     format::{
         kdb::parse_kdb,
-        kdbx3::{decrypt_kdbx3, parse_kdbx3},
-        kdbx4::{decrypt_kdbx4, parse_kdbx4},
+        kdbx3::{decrypt_kdbx3_with_limits, parse_kdbx3_with_limits},
+        kdbx4::{decrypt_kdbx4_with_limits, parse_kdbx4_with_limits},
         DatabaseVersionParseError,
     },
     DatabaseKey,
 };
 
 impl Database {
-    /// Parse a database from a std::io::Read
+    /// Parse a database from a std::io::Read using default [`OpenLimits`].
     pub fn open(source: &mut dyn std::io::Read, key: DatabaseKey) -> Result<Database, DatabaseOpenError> {
+        Database::open_with_limits(source, key, OpenLimits::default())
+    }
+
+    /// Parse a database from a std::io::Read while enforcing the given [`OpenLimits`].
+    pub fn open_with_limits(
+        source: &mut dyn std::io::Read,
+        key: DatabaseKey,
+        limits: OpenLimits,
+    ) -> Result<Database, DatabaseOpenError> {
         let mut data = Vec::new();
         source.read_to_end(&mut data)?;
 
-        Database::parse(data.as_ref(), key)
+        Database::parse_with_limits(data.as_ref(), key, limits)
     }
 
-    /// Parse a database from a byte slice
+    /// Parse a database from a byte slice using default [`OpenLimits`].
     pub fn parse(data: &[u8], key: DatabaseKey) -> Result<Database, DatabaseOpenError> {
+        Database::parse_with_limits(data, key, OpenLimits::default())
+    }
+
+    /// Parse a database from a byte slice while enforcing the given [`OpenLimits`].
+    pub fn parse_with_limits(
+        data: &[u8],
+        key: DatabaseKey,
+        limits: OpenLimits,
+    ) -> Result<Database, DatabaseOpenError> {
         let database_version = DatabaseVersion::parse(data)?;
 
         match database_version {
             DatabaseVersion::KDB(_) => parse_kdb(data, &key),
             DatabaseVersion::KDB2(_) => Err(DatabaseOpenError::UnsupportedVersion),
-            DatabaseVersion::KDB3(_) => parse_kdbx3(data, &key),
-            DatabaseVersion::KDB4(_) => parse_kdbx4(data, &key),
+            DatabaseVersion::KDB3(_) => parse_kdbx3_with_limits(data, &key, limits),
+            DatabaseVersion::KDB4(_) => parse_kdbx4_with_limits(data, &key, limits),
         }
     }
 
-    /// Helper function to load a database into its internal XML chunks
+    /// Helper function to load a database into its internal XML chunks using default [`OpenLimits`].
     pub fn get_xml(source: &mut dyn std::io::Read, key: DatabaseKey) -> Result<Vec<u8>, DatabaseOpenError> {
+        Database::get_xml_with_limits(source, key, OpenLimits::default())
+    }
+
+    /// Helper function to load a database into its internal XML chunks while enforcing [`OpenLimits`].
+    pub fn get_xml_with_limits(
+        source: &mut dyn std::io::Read,
+        key: DatabaseKey,
+        limits: OpenLimits,
+    ) -> Result<Vec<u8>, DatabaseOpenError> {
         let mut data = Vec::new();
         source.read_to_end(&mut data)?;
 
@@ -43,8 +70,8 @@ impl Database {
         let data = match database_version {
             DatabaseVersion::KDB(_) => return Err(DatabaseOpenError::UnsupportedVersion),
             DatabaseVersion::KDB2(_) => return Err(DatabaseOpenError::UnsupportedVersion),
-            DatabaseVersion::KDB3(_) => decrypt_kdbx3(data.as_ref(), &key)?.2,
-            DatabaseVersion::KDB4(_) => decrypt_kdbx4(data.as_ref(), &key)?.3,
+            DatabaseVersion::KDB3(_) => decrypt_kdbx3_with_limits(data.as_ref(), &key, limits)?.2,
+            DatabaseVersion::KDB4(_) => decrypt_kdbx4_with_limits(data.as_ref(), &key, limits)?.3,
         };
 
         Ok(data)
@@ -90,6 +117,10 @@ pub enum DatabaseOpenError {
     /// Errors related to parsing the database format
     #[error(transparent)]
     Format(#[from] DatabaseFormatError),
+
+    /// The file requested resources exceeding the configured [`OpenLimits`]
+    #[error(transparent)]
+    ResourceLimitExceeded(#[from] crate::config::ResourceLimitError),
 }
 
 /// Format-specific database parsing errors
