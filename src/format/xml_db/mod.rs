@@ -72,8 +72,12 @@ fn precheck_xml_limits(data: &[u8], limits: OpenLimits) -> Result<(), ParseXmlEr
                         }
                     }
                     "History" => {
+                        // Only the outermost <History> starts a new count; a nested
+                        // one must not restart it in the middle of an entry.
+                        if history_depth == 0 {
+                            current_history_entries = 0;
+                        }
                         history_depth = history_depth.saturating_add(1);
-                        current_history_entries = 0;
                     }
                     "Entry" => {
                         if history_depth > 0 {
@@ -152,7 +156,9 @@ fn precheck_xml_limits(data: &[u8], limits: OpenLimits) -> Result<(), ParseXmlEr
                     }
                     "History" => {
                         history_depth = history_depth.saturating_sub(1);
-                        current_history_entries = 0;
+                        if history_depth == 0 {
+                            current_history_entries = 0;
+                        }
                     }
                     _ => {}
                 }
@@ -475,6 +481,24 @@ mod tests {
 
     #[derive(Serialize, Deserialize)]
     struct Test<T>(T);
+
+    /// A `<History>` nested inside another must not restart the per-entry history count.
+    #[test]
+    fn nested_history_element_does_not_reset_the_per_entry_count() {
+        let xml = b"<KeePassFile><Root><Group><Entry><History>\
+            <Entry/><Entry/><History></History><Entry/><Entry/>\
+            </History></Entry></Group></Root></KeePassFile>";
+        let limits = crate::config::OpenLimits {
+            max_history_entries_per_entry: 3,
+            ..Default::default()
+        };
+        assert!(matches!(
+            super::precheck_xml_limits(xml, limits),
+            Err(super::ParseXmlError::ResourceLimit(
+                crate::config::ResourceLimitError::HistoryEntriesPerEntryExceeded { count: 4, limit: 3 }
+            ))
+        ));
+    }
 
     #[test]
     fn test_deserialize_uuid() {
