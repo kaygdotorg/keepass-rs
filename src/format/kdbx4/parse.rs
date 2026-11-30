@@ -388,7 +388,10 @@ fn parse_inner_header(
                 inner_random_stream = Some(InnerCipherConfig::try_from(u32::from_le_bytes(bytes))?);
             }
 
-            INNER_HEADER_RANDOM_STREAM_KEY => inner_random_stream_key = Some(entry_buffer.to_vec()),
+            // Wrapped at once so an error in a later field still wipes the key.
+            INNER_HEADER_RANDOM_STREAM_KEY => {
+                inner_random_stream_key = Some(Zeroizing::new(entry_buffer.to_vec()));
+            }
 
             #[allow(clippy::indexing_slicing)] // we check entry buffer length at the beginning of the block
             INNER_HEADER_BINARY_ATTACHMENTS => {
@@ -425,7 +428,7 @@ fn parse_inner_header(
 
     let inner_header = KDBX4InnerHeader {
         inner_random_stream,
-        inner_random_stream_key: Zeroizing::new(inner_random_stream_key),
+        inner_random_stream_key,
     };
 
     Ok((header_attachments, inner_header, pos))
