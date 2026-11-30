@@ -230,8 +230,13 @@ pub(crate) fn parse_kdbx3_with_limits(
     let (config, mut inner_decryptor, xml) = decrypt_kdbx3_with_limits(data, db_key, limits)?;
 
     // Parse XML data blocks
-    let mut db = crate::format::xml_db::parse_xml(&xml, &[], &mut *inner_decryptor)
-        .map_err(|e| DatabaseOpenError::Format(DatabaseFormatError::Kdbx3(Kdbx3OpenError::Xml(e))))?;
+    let mut db = crate::format::xml_db::parse_xml_with_limits(&xml, &[], &mut *inner_decryptor, limits)
+        .map_err(|e| match e {
+            crate::format::xml_db::ParseXmlError::ResourceLimit(limit_err) => {
+                DatabaseOpenError::from(limit_err)
+            }
+            other => DatabaseOpenError::Format(DatabaseFormatError::Kdbx3(Kdbx3OpenError::Xml(other))),
+        })?;
 
     db.config = config;
 

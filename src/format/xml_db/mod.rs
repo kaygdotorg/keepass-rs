@@ -21,6 +21,7 @@ use thiserror::Error;
 use uuid::Uuid;
 
 use crate::{
+    config::{OpenLimits, ResourceLimitError},
     crypt::ciphers::Cipher,
     db::{GroupId, Value},
     format::xml_db::{
@@ -30,13 +31,158 @@ use crate::{
 #[cfg(feature = "save_kdbx4")]
 use crate::{crypt::CryptographyError, db::DatabaseSaveError};
 
+/// Pre-scans XML events iteratively (zero recursion) to enforce group depth,
+/// element nesting depth, entry count, and history entry count limits before
+/// recursive serde deserialization runs.
+fn precheck_xml_limits(data: &[u8], limits: OpenLimits) -> Result<(), ParseXmlError> {
+    let mut reader = quick_xml::Reader::from_reader(data);
+    let mut buf = Vec::new();
+    let max_xml_depth = limits.max_group_depth.saturating_add(32);
+
+    let mut xml_depth: usize = 0;
+    let mut group_depth: usize = 0;
+    let mut history_depth: usize = 0;
+    let mut entry_count: usize = 0;
+    let mut current_history_entries: usize = 0;
+    let mut total_history_entries: usize = 0;
+
+    loop {
+        buf.clear();
+        match reader.read_event_into(&mut buf) {
+            Ok(quick_xml::events::Event::Start(ref e)) => {
+                xml_depth = xml_depth.saturating_add(1);
+                if xml_depth > max_xml_depth {
+                    return Err(ParseXmlError::ResourceLimit(
+                        ResourceLimitError::GroupDepthExceeded {
+                            depth: xml_depth,
+                            limit: limits.max_group_depth,
+                        },
+                    ));
+                }
+                match e.name().as_ref() {
+                    "Group" => {
+                        group_depth = group_depth.saturating_add(1);
+                        if group_depth > limits.max_group_depth {
+                            return Err(ParseXmlError::ResourceLimit(
+                                ResourceLimitError::GroupDepthExceeded {
+                                    depth: group_depth,
+                                    limit: limits.max_group_depth,
+                                },
+                            ));
+                        }
+                    }
+                    "History" => {
+                        history_depth = history_depth.saturating_add(1);
+                        current_history_entries = 0;
+                    }
+                    "Entry" => {
+                        if history_depth > 0 {
+                            current_history_entries = current_history_entries.saturating_add(1);
+                            if current_history_entries > limits.max_history_entries_per_entry {
+                                return Err(ParseXmlError::ResourceLimit(
+                                    ResourceLimitError::HistoryEntriesPerEntryExceeded {
+                                        count: current_history_entries,
+                                        limit: limits.max_history_entries_per_entry,
+                                    },
+                                ));
+                            }
+                            total_history_entries = total_history_entries.saturating_add(1);
+                            if total_history_entries > limits.max_total_history_entries {
+                                return Err(ParseXmlError::ResourceLimit(
+                                    ResourceLimitError::TotalHistoryEntriesExceeded {
+                                        count: total_history_entries,
+                                        limit: limits.max_total_history_entries,
+                                    },
+                                ));
+                            }
+                        } else {
+                            entry_count = entry_count.saturating_add(1);
+                            if entry_count > limits.max_entry_count {
+                                return Err(ParseXmlError::ResourceLimit(
+                                    ResourceLimitError::EntryCountExceeded {
+                                        count: entry_count,
+                                        limit: limits.max_entry_count,
+                                    },
+                                ));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Ok(quick_xml::events::Event::Empty(ref e)) => {
+                if e.name().as_ref() == "Entry" {
+                    if history_depth > 0 {
+                        current_history_entries = current_history_entries.saturating_add(1);
+                        if current_history_entries > limits.max_history_entries_per_entry {
+                            return Err(ParseXmlError::ResourceLimit(
+                                ResourceLimitError::HistoryEntriesPerEntryExceeded {
+                                    count: current_history_entries,
+                                    limit: limits.max_history_entries_per_entry,
+                                },
+                            ));
+                        }
+                        total_history_entries = total_history_entries.saturating_add(1);
+                        if total_history_entries > limits.max_total_history_entries {
+                            return Err(ParseXmlError::ResourceLimit(
+                                ResourceLimitError::TotalHistoryEntriesExceeded {
+                                    count: total_history_entries,
+                                    limit: limits.max_total_history_entries,
+                                },
+                            ));
+                        }
+                    } else {
+                        entry_count = entry_count.saturating_add(1);
+                        if entry_count > limits.max_entry_count {
+                            return Err(ParseXmlError::ResourceLimit(
+                                ResourceLimitError::EntryCountExceeded {
+                                    count: entry_count,
+                                    limit: limits.max_entry_count,
+                                },
+                            ));
+                        }
+                    }
+                }
+            }
+            Ok(quick_xml::events::Event::End(ref e)) => {
+                xml_depth = xml_depth.saturating_sub(1);
+                match e.name().as_ref() {
+                    "Group" => {
+                        group_depth = group_depth.saturating_sub(1);
+                    }
+                    "History" => {
+                        history_depth = history_depth.saturating_sub(1);
+                        current_history_entries = 0;
+                    }
+                    _ => {}
+                }
+            }
+            Ok(quick_xml::events::Event::Eof) => break,
+            Ok(_) => {}
+            Err(err) => return Err(ParseXmlError::Xml(quick_xml::DeError::from(err))),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
 pub fn parse_xml(
     data: &[u8],
     header_attachments: &[Value<Vec<u8>>],
     inner_decryptor: &mut dyn Cipher,
 ) -> Result<crate::db::Database, ParseXmlError> {
+    parse_xml_with_limits(data, header_attachments, inner_decryptor, OpenLimits::default())
+}
+
+pub fn parse_xml_with_limits(
+    data: &[u8],
+    header_attachments: &[Value<Vec<u8>>],
+    inner_decryptor: &mut dyn Cipher,
+    limits: OpenLimits,
+) -> Result<crate::db::Database, ParseXmlError> {
+    precheck_xml_limits(data, limits)?;
     let kdbx: KeePassFile = quick_xml::de::from_reader(data)?;
-    Ok(kdbx.xml_to_db(inner_decryptor, header_attachments)?)
+    kdbx.xml_to_db(inner_decryptor, header_attachments, limits)
 }
 
 /// Errors that can occur during parsing of the inner XML database of a KDBX file
@@ -51,6 +197,10 @@ pub enum ParseXmlError {
     /// encryption methods.
     #[error("Error unprotecting entry: {0}")]
     Unprotect(#[from] UnprotectError),
+
+    /// Structural or attachment resource limit exceeded while parsing XML.
+    #[error(transparent)]
+    ResourceLimit(#[from] ResourceLimitError),
 }
 
 #[cfg(feature = "save_kdbx4")]
@@ -99,7 +249,8 @@ impl KeePassFile {
         mut self,
         inner_decryptor: &mut dyn Cipher,
         header_attachments: &[Value<Vec<u8>>],
-    ) -> Result<crate::db::Database, UnprotectError> {
+        limits: OpenLimits,
+    ) -> Result<crate::db::Database, ParseXmlError> {
         let mut db = crate::db::Database::new_with_root_id(GroupId::from_uuid(self.root.group.uuid.0));
 
         let mut attachments = HashMap::new();
@@ -114,13 +265,16 @@ impl KeePassFile {
             attachments.insert(attachment.id, attachment);
         }
 
-        // convert XML attachments (KDBX3-style) to database attachments
+        // convert XML attachments (KDBX3-style) to database attachments under cumulative budget
+        let mut remaining_attachment_bytes = limits.max_total_attachment_decompressed_bytes;
         if let Some(binaries) = self.meta.binaries.take() {
             for binary in binaries.binaries {
                 // Entries point at the pool by the ID attribute (`<Value Ref="N"/>`),
                 // so the attachment has to keep that ID.
                 let id = crate::db::AttachmentId::new(binary.id);
-                let data = binary.xml_to_db(inner_decryptor)?;
+                let per_item_cap = remaining_attachment_bytes.min(limits.max_decompressed_bytes);
+                let (data, decoded_len) = binary.xml_to_db(inner_decryptor, per_item_cap)?;
+                remaining_attachment_bytes = remaining_attachment_bytes.saturating_sub(decoded_len);
 
                 attachments.insert(
                     id,
@@ -346,7 +500,7 @@ mod tests {
         let deleted_object = DeletedObject {
             uuid: UUID(Uuid::nil()),
             deletion_time: Some(Timestamp::new_iso8601(
-                chrono::NaiveDateTime::parse_from_str("2026-08-15T12:34:56", "%Y-%m-%dT%H:%M:%S").unwrap(),
+                crate::format::xml_db::timestamp::parse_iso8601_utc("2026-08-15T12:34:56Z").unwrap(),
             )),
         };
 

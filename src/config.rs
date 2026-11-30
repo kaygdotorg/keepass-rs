@@ -39,6 +39,21 @@ pub struct OpenLimits {
 
     /// Maximum decompressed payload size in bytes (default: 64 MiB).
     pub max_decompressed_bytes: usize,
+
+    /// Maximum `<Group>` nesting depth in the XML database (default: 64).
+    pub max_group_depth: usize,
+
+    /// Maximum cumulative decompressed bytes across all XML `<Binary>` attachments (default: 64 MiB).
+    pub max_total_attachment_decompressed_bytes: usize,
+
+    /// Maximum number of active `<Entry>` nodes in the database (default: 100,000).
+    pub max_entry_count: usize,
+
+    /// Maximum number of `<History>` snapshots per entry (default: 1,000).
+    pub max_history_entries_per_entry: usize,
+
+    /// Maximum total `<History>` snapshots across the entire database (default: 200,000).
+    pub max_total_history_entries: usize,
 }
 
 impl Default for OpenLimits {
@@ -49,6 +64,11 @@ impl Default for OpenLimits {
             max_argon2_parallelism: 16,
             max_aes_kdf_rounds: 10_000_000,
             max_decompressed_bytes: 64 * 1024 * 1024,
+            max_group_depth: 64,
+            max_total_attachment_decompressed_bytes: 64 * 1024 * 1024,
+            max_entry_count: 100_000,
+            max_history_entries_per_entry: 1_000,
+            max_total_history_entries: 200_000,
         }
     }
 }
@@ -148,6 +168,49 @@ pub enum ResourceLimitError {
     #[error("Decompressed payload exceeds limit ({limit} bytes)")]
     DecompressedSizeExceeded {
         /// Configured ceiling in bytes.
+        limit: usize,
+    },
+
+    /// XML `<Group>` (or element) nesting depth exceeds the configured ceiling.
+    #[error("XML group depth ({depth}) exceeds limit ({limit})")]
+    GroupDepthExceeded {
+        /// Observed nesting depth.
+        depth: usize,
+        /// Configured ceiling.
+        limit: usize,
+    },
+
+    /// Cumulative decompressed XML attachment size exceeds the configured ceiling.
+    #[error("Decompressed XML attachments exceed total limit ({limit} bytes)")]
+    AttachmentDecompressedSizeExceeded {
+        /// Configured ceiling in bytes.
+        limit: usize,
+    },
+
+    /// Total active entry count exceeds the configured ceiling.
+    #[error("Entry count ({count}) exceeds limit ({limit})")]
+    EntryCountExceeded {
+        /// Observed entry count.
+        count: usize,
+        /// Configured ceiling.
+        limit: usize,
+    },
+
+    /// History entry count on a single entry exceeds the configured ceiling.
+    #[error("History entries for one entry ({count}) exceed limit ({limit})")]
+    HistoryEntriesPerEntryExceeded {
+        /// Observed history count on one entry.
+        count: usize,
+        /// Configured ceiling.
+        limit: usize,
+    },
+
+    /// Total history entry count across the database exceeds the configured ceiling.
+    #[error("Total history entries ({count}) exceed limit ({limit})")]
+    TotalHistoryEntriesExceeded {
+        /// Observed total history entry count.
+        count: usize,
+        /// Configured ceiling.
         limit: usize,
     },
 }
