@@ -71,7 +71,7 @@ impl Database {
             DatabaseVersion::KDB(_) => return Err(DatabaseOpenError::UnsupportedVersion),
             DatabaseVersion::KDB2(_) => return Err(DatabaseOpenError::UnsupportedVersion),
             DatabaseVersion::KDB3(_) => decrypt_kdbx3_with_limits(data.as_ref(), &key, limits)?.2,
-            DatabaseVersion::KDB4(_) => decrypt_kdbx4_with_limits(data.as_ref(), &key, limits)?.3,
+            DatabaseVersion::KDB4(_) => decrypt_kdbx4_with_limits(data.as_ref(), &key, limits)?.3.to_vec(),
         };
 
         Ok(data)

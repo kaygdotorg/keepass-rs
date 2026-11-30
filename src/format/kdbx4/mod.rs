@@ -57,7 +57,23 @@ struct KDBX4OuterHeader {
 
 struct KDBX4InnerHeader {
     inner_random_stream: InnerCipherConfig,
-    inner_random_stream_key: Vec<u8>,
+    inner_random_stream_key: zeroize::Zeroizing<Vec<u8>>,
+}
+
+/// Drops any byte-slice-backed key buffer by overwriting its contents with zeroes via `zeroize`.
+pub(crate) struct ZeroizeBytes<T: AsMut<[u8]>>(pub(crate) T);
+
+impl<T: AsMut<[u8]>> std::ops::Deref for ZeroizeBytes<T> {
+    type Target = T;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl<T: AsMut<[u8]>> Drop for ZeroizeBytes<T> {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(self.0.as_mut());
+    }
 }
 
 #[cfg(feature = "save_kdbx4")]

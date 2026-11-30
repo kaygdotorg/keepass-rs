@@ -1,6 +1,7 @@
 use std::io::Write;
 
 use byteorder::{LittleEndian, WriteBytesExt};
+use zeroize::Zeroizing;
 
 use crate::{
     crypt,
@@ -20,7 +21,7 @@ use crate::{
     key::DatabaseKey,
 };
 
-use super::HEADER_PUBLIC_CUSTOM_DATA;
+use super::{ZeroizeBytes, HEADER_PUBLIC_CUSTOM_DATA};
 
 /// Dump a KeePass database using the key elements
 pub fn dump_kdbx4(
@@ -39,7 +40,7 @@ pub fn dump_kdbx4(
     let mut outer_iv = vec![0; db.config.outer_cipher_config.get_iv_size()];
     getrandom::fill(&mut outer_iv)?;
 
-    let mut inner_random_stream_key = vec![0; db.config.inner_cipher_config.get_key_size()];
+    let mut inner_random_stream_key = Zeroizing::new(vec![0; db.config.inner_cipher_config.get_key_size()]);
     getrandom::fill(&mut inner_random_stream_key)?;
 
     let (kdf, kdf_seed) = db.config.kdf_config.get_kdf_and_seed()?;
@@ -72,17 +73,24 @@ pub fn dump_kdbx4(
     // derive master key from composite key, transform_seed, transform_rounds and master_seed
     let key_elements = db_key.get_key_elements()?;
     let key_elements: Vec<&[u8]> = key_elements.iter().map(|v| &v[..]).collect();
-    let composite_key = crypt::calculate_sha256(&key_elements);
-    let transformed_key = kdf.transform_key(&composite_key)?;
-    let master_key = crypt::calculate_sha256(&[&master_seed, &transformed_key]);
+    let composite_key = ZeroizeBytes(crypt::calculate_sha256(&key_elements));
+    let transformed_key = ZeroizeBytes(kdf.transform_key(&composite_key)?);
+    let master_key = ZeroizeBytes(crypt::calculate_sha256(&[
+        &master_seed,
+        transformed_key.as_slice(),
+    ]));
 
     // verify credentials
-    let hmac_key = crypt::calculate_sha512(&[&master_seed, &transformed_key, &hmac_block_stream::HMAC_KEY_END]);
-    let header_hmac_key = hmac_block_stream::get_hmac_block_key(u64::MAX, &hmac_key);
+    let hmac_key = ZeroizeBytes(crypt::calculate_sha512(&[
+        &master_seed,
+        transformed_key.as_slice(),
+        &hmac_block_stream::HMAC_KEY_END,
+    ]));
+    let header_hmac_key = ZeroizeBytes(hmac_block_stream::get_hmac_block_key(u64::MAX, &hmac_key));
 
     #[allow(clippy::expect_used)] // HMAC key is always correctly sized, so this can't fail
     let header_hmac =
-        crypt::calculate_hmac(&[&header_data], &header_hmac_key).expect("HMAC key always correctly sized");
+        crypt::calculate_hmac(&[&header_data], header_hmac_key.as_slice()).expect("HMAC key always correctly sized");
 
     writer.write_all(&header_hmac)?;
 
@@ -94,27 +102,29 @@ pub fn dump_kdbx4(
 
     // convert database to XML and header attachments
     let (xml, attachments) = crate::format::xml_db::to_xml(db, &mut *inner_cipher)?;
+    let xml = Zeroizing::new(xml);
 
     // dump inner header into buffer
-    let mut payload = Vec::new();
+    let mut payload = Zeroizing::new(Vec::new());
     KDBX4InnerHeader {
         inner_random_stream: db.config.inner_cipher_config.clone(),
         inner_random_stream_key,
     }
-    .dump(&attachments, &mut payload)?;
+    .dump(&attachments, &mut *payload)?;
 
-    payload.extend(xml);
+    payload.extend_from_slice(&xml);
 
-    let payload_compressed = db
-        .config
-        .compression_config
-        .get_compression()
-        .compress(&payload)?;
+    let payload_compressed = Zeroizing::new(
+        db.config
+            .compression_config
+            .get_compression()
+            .compress(&payload)?,
+    );
 
     let payload_encrypted = db
         .config
         .outer_cipher_config
-        .get_cipher(&master_key, &outer_iv)?
+        .get_cipher(master_key.as_slice(), &outer_iv)?
         .encrypt(&payload_compressed)?;
 
     let payload_hmac = hmac_block_stream::write_hmac_block_stream(&payload_encrypted, &hmac_key);

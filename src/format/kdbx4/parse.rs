@@ -4,6 +4,7 @@ use std::convert::{TryFrom, TryInto};
 
 use byteorder::{ByteOrder, LittleEndian};
 use thiserror::Error;
+use zeroize::Zeroizing;
 
 use crate::{
     config::{CompressionConfig, DatabaseConfig, InnerCipherConfig, KdfConfig, OpenLimits, OuterCipherConfig},
@@ -23,7 +24,7 @@ use crate::{
     key::{DatabaseKey, DatabaseKeyError},
 };
 
-use super::KDBX4InnerHeader;
+use super::{KDBX4InnerHeader, ZeroizeBytes};
 
 /// Open, decrypt and parse a KeePass database using default [`OpenLimits`].
 #[cfg(test)]
@@ -40,8 +41,14 @@ pub(crate) fn parse_kdbx4_with_limits(
     let (config, header_attachments, mut inner_decryptor, xml) =
         decrypt_kdbx4_with_limits(data, db_key, limits)?;
 
-    let mut db = crate::format::xml_db::parse_xml(&xml, &header_attachments, &mut *inner_decryptor)
-        .map_err(|e| DatabaseOpenError::Format(DatabaseFormatError::Kdbx4(Kdbx4OpenError::Xml(e))))?;
+    let mut db =
+        crate::format::xml_db::parse_xml_with_limits(&xml, &header_attachments, &mut *inner_decryptor, limits)
+            .map_err(|e| match e {
+                crate::format::xml_db::ParseXmlError::ResourceLimit(limit_err) => {
+                    DatabaseOpenError::from(limit_err)
+                }
+                other => DatabaseOpenError::Format(DatabaseFormatError::Kdbx4(Kdbx4OpenError::Xml(other))),
+            })?;
 
     db.config = config;
 
@@ -54,7 +61,7 @@ pub(crate) fn decrypt_kdbx4_with_limits(
     data: &[u8],
     db_key: &DatabaseKey,
     limits: OpenLimits,
-) -> Result<(DatabaseConfig, Vec<Value<Vec<u8>>>, Box<dyn Cipher>, Vec<u8>), DatabaseOpenError> {
+) -> Result<(DatabaseConfig, Vec<Value<Vec<u8>>>, Box<dyn Cipher>, Zeroizing<Vec<u8>>), DatabaseOpenError> {
     let version = DatabaseVersion::parse(data)?;
 
     // parse header
@@ -97,24 +104,29 @@ pub(crate) fn decrypt_kdbx4_with_limits(
     // derive master key from composite key, transform_seed, transform_rounds and master_seed
     let key_elements = db_key.get_key_elements()?;
     let key_elements: Vec<&[u8]> = key_elements.iter().map(|v| &v[..]).collect();
-    let composite_key = crypt::calculate_sha256(&key_elements);
-    let transformed_key = outer_header
-        .kdf_config
-        .get_kdf_seeded(&outer_header.kdf_seed)
-        .transform_key(&composite_key)?;
-    let master_key = crypt::calculate_sha256(&[outer_header.master_seed.as_ref(), &transformed_key]);
+    let composite_key = ZeroizeBytes(crypt::calculate_sha256(&key_elements));
+    let transformed_key = ZeroizeBytes(
+        outer_header
+            .kdf_config
+            .get_kdf_seeded(&outer_header.kdf_seed)
+            .transform_key(&composite_key)?,
+    );
+    let master_key = ZeroizeBytes(crypt::calculate_sha256(&[
+        outer_header.master_seed.as_ref(),
+        transformed_key.as_slice(),
+    ]));
 
     // verify credentials
-    let hmac_key = crypt::calculate_sha512(&[
+    let hmac_key = ZeroizeBytes(crypt::calculate_sha512(&[
         &outer_header.master_seed,
-        &transformed_key,
+        transformed_key.as_slice(),
         &hmac_block_stream::HMAC_KEY_END,
-    ]);
-    let header_hmac_key = hmac_block_stream::get_hmac_block_key(u64::MAX, &hmac_key);
+    ]));
+    let header_hmac_key = ZeroizeBytes(hmac_block_stream::get_hmac_block_key(u64::MAX, &hmac_key));
 
     #[allow(clippy::expect_used)] // HMAC block key is always correctly sized, so this can't fail
     if header_hmac
-        != crypt::calculate_hmac(&[header_data], &header_hmac_key)
+        != crypt::calculate_hmac(&[header_data], header_hmac_key.as_slice())
             .expect("HMAC block key always correctly sized")
             .as_slice()
     {
@@ -126,24 +138,31 @@ pub(crate) fn decrypt_kdbx4_with_limits(
         .map_err(|e| DatabaseOpenError::Format(DatabaseFormatError::Kdbx4(Kdbx4OpenError::BlockStream(e))))?;
 
     // Decrypt and decompress encrypted payload
-    let payload_compressed = outer_header
-        .outer_cipher_config
-        .get_cipher(&master_key, &outer_header.outer_iv)?
-        .decrypt(&payload_encrypted)?;
+    let payload_compressed = Zeroizing::new(
+        outer_header
+            .outer_cipher_config
+            .get_cipher(master_key.as_slice(), &outer_header.outer_iv)?
+            .decrypt(&payload_encrypted)?,
+    );
 
-    let payload = outer_header
-        .compression_config
-        .get_compression()
-        .decompress(&payload_compressed, limits.max_decompressed_bytes)?;
+    let payload = Zeroizing::new(
+        outer_header
+            .compression_config
+            .get_compression()
+            .decompress(&payload_compressed, limits.max_decompressed_bytes)?,
+    );
 
     // KDBX4 has inner header, too - parse it
     let (header_attachments, inner_header, body_start) = parse_inner_header(&payload)
         .map_err(|e| DatabaseOpenError::Format(DatabaseFormatError::Kdbx4(Kdbx4OpenError::InnerHeader(e))))?;
 
     // after inner header is one XML document
-    let xml = payload
-        .get(body_start..)
-        .ok_or(DatabaseOpenError::UnexpectedEof)?;
+    let xml = Zeroizing::new(
+        payload
+            .get(body_start..)
+            .ok_or(DatabaseOpenError::UnexpectedEof)?
+            .to_vec(),
+    );
 
     // initialize the inner decryptor
     let inner_decryptor = inner_header
@@ -159,7 +178,7 @@ pub(crate) fn decrypt_kdbx4_with_limits(
         public_custom_data: outer_header.public_custom_data,
     };
 
-    Ok((config, header_attachments, inner_decryptor, xml.to_vec()))
+    Ok((config, header_attachments, inner_decryptor, xml))
 }
 
 fn parse_outer_header(data: &[u8]) -> Result<(KDBX4OuterHeader, usize), Kdbx4OuterHeaderError> {
@@ -406,7 +425,7 @@ fn parse_inner_header(
 
     let inner_header = KDBX4InnerHeader {
         inner_random_stream,
-        inner_random_stream_key,
+        inner_random_stream_key: Zeroizing::new(inner_random_stream_key),
     };
 
     Ok((header_attachments, inner_header, pos))
