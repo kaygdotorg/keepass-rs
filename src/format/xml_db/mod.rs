@@ -228,6 +228,10 @@ fn precheck_xml_limits(data: &[u8], limits: OpenLimits) -> Result<Vec<BlankValue
                 }
             }
             Ok(quick_xml::events::Event::Text(ref e)) => {
+                // Tested before anything is copied: almost every value has other text.
+                if open_value.is_some() && !e.bytes().all(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n')) {
+                    open_value = None;
+                }
                 if let Some(value) = open_value.as_mut() {
                     // XML reads a written line end as one line feed.
                     if !value.push(&e.replace("\r\n", "\n").replace('\r', "\n")) {
