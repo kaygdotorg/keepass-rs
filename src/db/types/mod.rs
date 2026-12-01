@@ -193,6 +193,15 @@ impl Database {
     /// saving would still write them, and leaves references to history
     /// positions that no longer hold the same version. This puts both right.
     pub fn remove_unused_attachments(&mut self) -> usize {
+        self.rebuild_attachment_references();
+        let before = self.attachments.len();
+        self.attachments
+            .retain(|_, attachment| !attachment.entries.is_empty());
+        before - self.attachments.len()
+    }
+
+    /// Records for every attachment which item versions use it.
+    pub(crate) fn rebuild_attachment_references(&mut self) {
         for attachment in self.attachments.values_mut() {
             attachment.entries.clear();
         }
@@ -207,10 +216,17 @@ impl Database {
                 }
             }
         }
-        let before = self.attachments.len();
-        self.attachments
-            .retain(|_, attachment| !attachment.entries.is_empty());
-        before - self.attachments.len()
+    }
+
+    /// Returns whether any item, in its current version or its history, uses the
+    /// attachment. It reads the items, because history added directly to an item
+    /// is not in the recorded references.
+    pub(crate) fn attachment_in_use(&self, id: AttachmentId) -> bool {
+        self.entries.values().any(|entry| {
+            std::iter::once(entry)
+                .chain(entry.history.iter().flat_map(|history| history.entries.iter()))
+                .any(|version| version.attachments.values().any(|used| *used == id))
+        })
     }
 
     /// Get the number of attachments in the database

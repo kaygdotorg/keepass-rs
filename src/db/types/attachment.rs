@@ -171,26 +171,19 @@ impl AttachmentMut<'_> {
     }
 
     /// Remove this attachment from the database, and all references to it
-    pub fn remove(mut self) {
+    pub fn remove(self) {
         let id = self.id;
-
-        self.foreach_entry_mut(
-            |mut entry| {
-                let mut attachments_to_remove = Vec::new();
-                for (name, attachment_id) in &entry.attachments {
-                    if *attachment_id == id {
-                        attachments_to_remove.push(name.clone());
-                    }
+        // Every version is searched: history added directly to an item is not in
+        // the recorded references.
+        for entry in self.database.entries.values_mut() {
+            entry.attachments.retain(|_, used| *used != id);
+            if let Some(history) = entry.history.as_mut() {
+                for version in &mut history.entries {
+                    version.attachments.retain(|_, used| *used != id);
                 }
-
-                for name in attachments_to_remove {
-                    entry.attachments.remove(&name);
-                }
-            },
-            true,
-        );
-
-        self.database.attachments.remove(&self.id);
+            }
+        }
+        self.database.attachments.remove(&id);
     }
 }
 

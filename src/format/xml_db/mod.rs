@@ -328,6 +328,9 @@ impl KeePassFile {
 
         db.attachments = attachments;
         db.custom_icons = custom_icons;
+        // Attachment data and the items that use it are separate parts of the file,
+        // like icons below.
+        db.rebuild_attachment_references();
 
         // Re-populate CustomIcon back-reference sets.
         //

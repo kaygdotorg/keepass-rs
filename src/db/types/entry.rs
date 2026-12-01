@@ -451,48 +451,37 @@ impl EntryMut<'_> {
 
     /// Remove an attachment by name from this entry.
     ///
-    /// If it was the last reference to the attachment, remove it from the database.
+    /// The data stays while any item version, in current use or in history, still
+    /// refers to it; otherwise it is removed from the database.
     pub fn remove_attachment_by_name(&mut self, name: &str) {
-        let id = self.id;
-
         // remove the attachment reference from this entry
         if let Some(attachment_id) = self.attachments.remove(name) {
-            if let Some(mut attachment) = self.database.attachment_mut(attachment_id) {
-                attachment.entries.retain(|&(entry_id, _)| entry_id != id);
-
-                // if this was the last entry referencing the attachment, remove it from the database
-                if attachment.entries.is_empty() {
-                    attachment.remove();
-                }
-            }
+            self.release_attachment(attachment_id);
         }
     }
 
     /// Remove an attachment by id from this entry.
     ///
-    /// If it was the last reference to the attachment, remove it from the database.
+    /// The data stays while any item version, in current use or in history, still
+    /// refers to it; otherwise it is removed from the database.
     pub fn remove_attachment_by_id(&mut self, attachment_id: AttachmentId) {
-        let id = self.id;
-
         // remove the attachment reference from this entry
-        let mut names_to_remove = Vec::new();
-        for (name, &att_id) in &self.attachments {
-            if att_id == attachment_id {
-                names_to_remove.push(name.clone());
-            }
+        self.attachments.retain(|_, id| *id != attachment_id);
+        self.release_attachment(attachment_id);
+    }
+
+    /// Records that this version no longer uses an attachment, and removes the data
+    /// if nothing else does.
+    fn release_attachment(&mut self, attachment_id: AttachmentId) {
+        if self.attachments.values().any(|id| *id == attachment_id) {
+            return;
         }
-
-        for name in names_to_remove {
-            self.attachments.remove(&name);
+        let this = (self.id, self.history_index);
+        if let Some(attachment) = self.database.attachments.get_mut(&attachment_id) {
+            attachment.entries.remove(&this);
         }
-
-        if let Some(mut attachment) = self.database.attachment_mut(attachment_id) {
-            attachment.entries.retain(|&(entry_id, _)| entry_id != id);
-
-            // if this was the last entry referencing the attachment, remove it from the database
-            if attachment.entries.is_empty() {
-                attachment.remove();
-            }
+        if !self.database.attachment_in_use(attachment_id) {
+            self.database.attachments.remove(&attachment_id);
         }
     }
 
@@ -629,18 +618,17 @@ impl EntryMut<'_> {
         }
         attachment_ids.sort_by_key(|attachment_id| attachment_id.id());
         attachment_ids.dedup();
-        for attachment_id in attachment_ids {
-            if let Some(mut attachment) = self.database.attachment_mut(attachment_id) {
-                attachment.entries.retain(|&(entry_id, _)| entry_id != id);
+        let entry = self.database.entries.remove(&self.id).expect("Entry not found");
 
-                // if this was the last entry referencing the attachment, remove it from the database
-                if attachment.entries.is_empty() {
-                    attachment.remove();
-                }
+        // The entry is gone, so only other items can still need these files.
+        for attachment_id in attachment_ids {
+            if let Some(attachment) = self.database.attachments.get_mut(&attachment_id) {
+                attachment.entries.retain(|&(entry_id, _)| entry_id != id);
+            }
+            if !self.database.attachment_in_use(attachment_id) {
+                self.database.attachments.remove(&attachment_id);
             }
         }
-
-        let entry = self.database.entries.remove(&self.id).expect("Entry not found");
 
         // Remove from parent group
         let mut parent = self
