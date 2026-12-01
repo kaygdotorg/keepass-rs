@@ -266,6 +266,9 @@ pub fn parse_xml_with_limits(
     inner_decryptor: &mut dyn Cipher,
     limits: OpenLimits,
 ) -> Result<crate::db::Database, ParseXmlError> {
+    // The pre-scan reports offsets without a byte-order mark, so remove it before
+    // those offsets are used on the same bytes.
+    let data = data.strip_prefix(b"\xef\xbb\xbf").unwrap_or(data);
     let blanks = precheck_xml_limits(data, limits)?;
     let data = keep_blank_values(data, &blanks);
     let kdbx: KeePassFile = quick_xml::de::from_reader(data.as_ref())?;
@@ -567,6 +570,22 @@ mod tests {
     struct Test<T>(T);
 
     /// A `<History>` nested inside another must not restart the per-entry history count.
+    /// A byte-order mark before the XML must not shift where a blank value is kept.
+    #[test]
+    fn a_byte_order_mark_does_not_break_a_blank_value() {
+        let xml = "\u{feff}<?xml version=\"1.0\" encoding=\"utf-8\"?>\r\n<KeePassFile><Meta></Meta><Root>\
+            <Group><UUID>AAECAwQFBgcICQoLDA0ODw==</UUID><Name>r</Name>\
+            <Entry><UUID>AQECAwQFBgcICQoLDA0ODw==</UUID>\
+            <String><Key>Notes</Key><Value>  </Value></String>\
+            <String><Key>Title</Key><Value>t</Value></String></Entry></Group></Root></KeePassFile>";
+        let mut cipher = crate::config::InnerCipherConfig::Plain.get_cipher(&[]).unwrap();
+        let db = super::parse_xml(xml.as_bytes(), &[], &mut *cipher).unwrap();
+        let root = db.root();
+        let entry = root.entries().next().unwrap();
+        assert_eq!(entry.get("Notes"), Some("  "));
+        assert_eq!(entry.get("Title"), Some("t"));
+    }
+
     #[test]
     fn nested_history_element_does_not_reset_the_per_entry_count() {
         let xml = b"<KeePassFile><Root><Group><Entry><History>\
