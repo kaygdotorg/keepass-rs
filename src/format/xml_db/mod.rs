@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize, Serializer};
 
 use base64::{engine::general_purpose as base64_engine, Engine as _};
 use std::collections::{HashMap, HashSet};
+use std::convert::TryFrom;
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -31,10 +32,50 @@ use crate::{
 #[cfg(feature = "save_kdbx4")]
 use crate::{crypt::CryptographyError, db::DatabaseSaveError};
 
+/// A field value made only of spaces or line breaks, found by the pre-scan.
+struct BlankValue {
+    /// Offset of the `>` that closes the `<Value>` start tag.
+    tag_end: usize,
+    text: String,
+}
+
+impl BlankValue {
+    /// Adds the next piece of element content, or returns `false` if it is not blank.
+    fn push(&mut self, piece: &str) -> bool {
+        let blank = piece.chars().all(|c| matches!(c, ' ' | '\t' | '\r' | '\n'));
+        if blank {
+            self.text.push_str(piece);
+        }
+        blank
+    }
+}
+
+/// Returns `data` with each blank field value repeated in an attribute of its
+/// `<Value>` tag, copying nothing when there are none.
+fn keep_blank_values<'a>(data: &'a [u8], blanks: &[BlankValue]) -> std::borrow::Cow<'a, [u8]> {
+    if blanks.is_empty() {
+        return data.into();
+    }
+    let mut out = Vec::with_capacity(data.len() + blanks.len() * 48);
+    let mut copied = 0;
+    for blank in blanks {
+        let Some(before) = data.get(copied..blank.tag_end) else {
+            continue;
+        };
+        out.extend_from_slice(before);
+        out.extend_from_slice(b" KeepassRsBlank=\"");
+        out.extend_from_slice(base64_engine::STANDARD.encode(&blank.text).as_bytes());
+        out.push(b'"');
+        copied = blank.tag_end;
+    }
+    out.extend_from_slice(data.get(copied..).unwrap_or_default());
+    out.into()
+}
+
 /// Pre-scans XML events iteratively (zero recursion) to enforce group depth,
 /// element nesting depth, entry count, and history entry count limits before
-/// recursive serde deserialization runs.
-fn precheck_xml_limits(data: &[u8], limits: OpenLimits) -> Result<(), ParseXmlError> {
+/// recursive serde deserialization runs. Returns the blank field values.
+fn precheck_xml_limits(data: &[u8], limits: OpenLimits) -> Result<Vec<BlankValue>, ParseXmlError> {
     let mut reader = quick_xml::Reader::from_reader(data);
     let mut buf = Vec::new();
     let max_xml_depth = limits.max_group_depth.saturating_add(32);
@@ -45,11 +86,26 @@ fn precheck_xml_limits(data: &[u8], limits: OpenLimits) -> Result<(), ParseXmlEr
     let mut entry_count: usize = 0;
     let mut current_history_entries: usize = 0;
     let mut total_history_entries: usize = 0;
+    let mut in_string = false;
+    let mut open_value: Option<BlankValue> = None;
+    let mut blanks = Vec::new();
 
     loop {
         buf.clear();
         match reader.read_event_into(&mut buf) {
             Ok(quick_xml::events::Event::Start(ref e)) => {
+                open_value = None;
+                match e.name().as_ref() {
+                    "String" => in_string = true,
+                    "Value" if in_string => {
+                        let after = usize::try_from(reader.buffer_position()).unwrap_or(0);
+                        open_value = after.checked_sub(1).map(|tag_end| BlankValue {
+                            tag_end,
+                            text: String::new(),
+                        });
+                    }
+                    _ => {}
+                }
                 xml_depth = xml_depth.saturating_add(1);
                 if xml_depth > max_xml_depth {
                     return Err(ParseXmlError::ResourceLimit(
@@ -149,6 +205,14 @@ fn precheck_xml_limits(data: &[u8], limits: OpenLimits) -> Result<(), ParseXmlEr
                 }
             }
             Ok(quick_xml::events::Event::End(ref e)) => {
+                if e.name().as_ref() == "String" {
+                    in_string = false;
+                }
+                if let Some(value) = open_value.take() {
+                    if !value.text.is_empty() {
+                        blanks.push(value);
+                    }
+                }
                 xml_depth = xml_depth.saturating_sub(1);
                 match e.name().as_ref() {
                     "Group" => {
@@ -163,12 +227,28 @@ fn precheck_xml_limits(data: &[u8], limits: OpenLimits) -> Result<(), ParseXmlEr
                     _ => {}
                 }
             }
+            Ok(quick_xml::events::Event::Text(ref e)) => {
+                if let Some(value) = open_value.as_mut() {
+                    // XML reads a written line end as one line feed.
+                    if !value.push(&e.replace("\r\n", "\n").replace('\r', "\n")) {
+                        open_value = None;
+                    }
+                }
+            }
+            Ok(quick_xml::events::Event::GeneralRef(ref e)) => {
+                if let Some(value) = open_value.as_mut() {
+                    let character = e.resolve_char_ref().ok().flatten();
+                    if !character.is_some_and(|c| value.push(c.encode_utf8(&mut [0; 4]))) {
+                        open_value = None;
+                    }
+                }
+            }
             Ok(quick_xml::events::Event::Eof) => break,
-            Ok(_) => {}
+            Ok(_) => open_value = None,
             Err(err) => return Err(ParseXmlError::Xml(quick_xml::DeError::from(err))),
         }
     }
-    Ok(())
+    Ok(blanks)
 }
 
 #[cfg(test)]
@@ -186,8 +266,9 @@ pub fn parse_xml_with_limits(
     inner_decryptor: &mut dyn Cipher,
     limits: OpenLimits,
 ) -> Result<crate::db::Database, ParseXmlError> {
-    precheck_xml_limits(data, limits)?;
-    let kdbx: KeePassFile = quick_xml::de::from_reader(data)?;
+    let blanks = precheck_xml_limits(data, limits)?;
+    let data = keep_blank_values(data, &blanks);
+    let kdbx: KeePassFile = quick_xml::de::from_reader(data.as_ref())?;
     kdbx.xml_to_db(inner_decryptor, header_attachments, limits)
 }
 

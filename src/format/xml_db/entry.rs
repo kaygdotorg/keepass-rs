@@ -11,7 +11,7 @@ use crate::{
     crypt::{ciphers::Cipher, CryptographyError},
     db::{AttachmentId, Color, EntryId, EntryMut, GroupId},
     format::xml_db::{
-        custom_serde::{cs_bool, cs_opt_bool, cs_opt_fromstr, cs_opt_string},
+        custom_serde::{cs_bool, cs_kept_string, cs_opt_bool, cs_opt_fromstr, cs_opt_string},
         meta::CustomData,
         tags::split_tags,
         times::Times,
@@ -103,6 +103,9 @@ impl<'de> Deserialize<'de> for Entry {
         struct OptPlainString(#[serde(with = "cs_opt_string")] Option<String>);
 
         #[derive(Deserialize)]
+        struct OptKeptString(#[serde(with = "cs_kept_string")] Option<String>);
+
+        #[derive(Deserialize)]
         struct OptBool(#[serde(with = "cs_opt_bool")] Option<bool>);
 
         struct EntryVisitor;
@@ -143,7 +146,7 @@ impl<'de> Deserialize<'de> for Entry {
                         "ForegroundColor" => foreground_color = map.next_value::<OptColor>()?.0,
                         "BackgroundColor" => background_color = map.next_value::<OptColor>()?.0,
                         "OverrideURL" => override_url = map.next_value::<OptPlainString>()?.0,
-                        "Tags" => tags = map.next_value::<OptPlainString>()?.0,
+                        "Tags" => tags = map.next_value::<OptKeptString>()?.0,
                         "Times" => times = map.next_value()?,
                         "String" => string_fields.push(map.next_value()?),
                         "Binary" => binary_fields.push(map.next_value()?),
@@ -236,10 +239,11 @@ impl Entry {
             .min(self.string_fields.len());
         let mut string_fields = self.string_fields.into_iter();
 
-        for field in string_fields.by_ref().take(split) {
-            let fval = field.value.value.unwrap_or_default();
+        for mut field in string_fields.by_ref().take(split) {
+            let fval = field.value.take_text();
             let value = if field.value.protected {
-                let fval = base64_engine::STANDARD.decode(fval)?;
+                // Space around base64 is layout, not part of the protected value.
+                let fval = base64_engine::STANDARD.decode(fval.trim())?;
                 let fval = inner_decryptor.decrypt(&fval)?;
                 let fval = String::from_utf8_lossy(&fval).to_string();
 
@@ -277,10 +281,11 @@ impl Entry {
             }
         }
 
-        for field in string_fields {
-            let fval = field.value.value.unwrap_or_default();
+        for mut field in string_fields {
+            let fval = field.value.take_text();
             let value = if field.value.protected {
-                let fval = base64_engine::STANDARD.decode(fval)?;
+                // Space around base64 is layout, not part of the protected value.
+                let fval = base64_engine::STANDARD.decode(fval.trim())?;
                 let fval = inner_decryptor.decrypt(&fval)?;
                 let fval = String::from_utf8_lossy(&fval).to_string();
 
@@ -322,11 +327,13 @@ impl Entry {
                 StringValue {
                     protected: true,
                     value: Some(encoded),
+                    kept_blank: None,
                 }
             } else {
                 StringValue {
                     protected: false,
                     value: Some(v.as_str().to_string()),
+                    kept_blank: None,
                 }
             };
 
@@ -419,10 +426,26 @@ pub struct StringValue {
     #[serde(
         default,
         rename = "$value",
-        with = "cs_opt_string",
+        with = "cs_kept_string",
         skip_serializing_if = "Option::is_none"
     )]
     value: Option<String>,
+
+    /// Base64 of a value made only of spaces or line breaks, added by the
+    /// pre-scan: the deserializer drops such text from an element with attributes.
+    #[serde(default, rename = "@KeepassRsBlank")]
+    kept_blank: Option<String>,
+}
+
+impl StringValue {
+    /// Takes the value's text, including a value of only spaces or line breaks.
+    fn take_text(&mut self) -> String {
+        let blank = self.kept_blank.take().and_then(|encoded| {
+            let bytes = base64_engine::STANDARD.decode(encoded).ok()?;
+            String::from_utf8(bytes).ok()
+        });
+        self.value.take().or(blank).unwrap_or_default()
+    }
 }
 
 impl Serialize for StringValue {
@@ -599,6 +622,7 @@ mod tests {
             value: StringValue {
                 protected: false,
                 value: Some("user123".to_string()),
+                kept_blank: None,
             },
         };
 
@@ -613,6 +637,7 @@ mod tests {
             value: StringValue {
                 protected: true,
                 value: Some("cGFzc3dvcmQ=".to_string()),
+                kept_blank: None,
             },
         };
 

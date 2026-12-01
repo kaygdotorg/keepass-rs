@@ -13,10 +13,13 @@ pub const TAG_DELIMITERS: &str = ";,\t";
 
 /// Parse a `<Tags>` element value into a list of tags.
 ///
-/// Splits on either `;`, `,`, or tab and trims surrounding whitespace.
+/// Splits on either `;`, `,`, or tab. A list that uses only `;`, the delimiter
+/// this library writes, keeps each tag exactly, so padded tags survive a save and
+/// an open. Lists using commas or tabs have the space around each tag trimmed.
 pub fn split_tags(raw: &str) -> Vec<String> {
+    let as_written = !raw.contains(|c| c != ';' && TAG_DELIMITERS.contains(c));
     raw.split(|c| TAG_DELIMITERS.contains(c))
-        .map(str::trim)
+        .map(|tag| if as_written { tag } else { tag.trim() })
         .map(str::to_string)
         .collect()
 }

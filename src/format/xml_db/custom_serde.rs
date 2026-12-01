@@ -160,3 +160,24 @@ pub mod cs_opt_string {
         }
     }
 }
+
+/// Optional text that is kept exactly as written. Only a missing or empty element
+/// is `None`, so a value of spaces or line breaks survives a save and an open.
+pub mod cs_kept_string {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub fn serialize<S, T>(data: &Option<T>, s: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+        T: Serialize,
+    {
+        super::cs_opt_string::serialize(data, s)
+    }
+
+    pub fn deserialize<'de, D>(d: D) -> Result<Option<String>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        Ok(Option::<String>::deserialize(d)?.filter(|text| !text.is_empty()))
+    }
+}

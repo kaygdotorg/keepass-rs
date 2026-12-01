@@ -44,6 +44,38 @@ fn old_file(db: &Database, id: EntryId, name: &str) -> Option<Vec<u8>> {
 }
 
 #[test]
+fn whitespace_only_text_and_padded_tags_survive_save_and_open() {
+    let mut db = Database::new();
+    let id = add_entry(&mut db, "t");
+    {
+        let mut entry = db.entry_mut(id).unwrap();
+        entry.set_unprotected(fields::NOTES, "   ");
+        entry.set_unprotected(fields::USERNAME, " \n\t ");
+        entry.set_protected(fields::PASSWORD, "  ");
+        entry.set_unprotected(fields::URL, "  padded \n");
+        entry.set_unprotected("Carriage", "\r\n \r");
+        entry.tags = vec!["  padded ".to_owned(), "   ".to_owned()];
+    }
+    db.root_mut().notes = Some("  \n ".to_owned());
+    db.root_mut().tags = vec![" group tag ".to_owned()];
+
+    let back = reopen(&db);
+    let entry = back.entry(id).unwrap();
+    for field in [
+        fields::NOTES,
+        fields::USERNAME,
+        fields::PASSWORD,
+        fields::URL,
+        "Carriage",
+    ] {
+        assert_eq!(entry.get(field), db.entry(id).unwrap().get(field), "{field}");
+    }
+    assert_eq!(entry.tags, db.entry(id).unwrap().tags);
+    assert_eq!(back.root().notes, db.root().notes);
+    assert_eq!(back.root().tags, db.root().tags);
+}
+
+#[test]
 fn removing_a_file_keeps_it_for_an_old_version_made_in_memory() {
     let mut db = Database::new();
     let id = add_entry(&mut db, "a");
