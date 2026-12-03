@@ -244,10 +244,9 @@ impl Entry {
             let value = if field.value.protected {
                 // Space around base64 is layout, not part of the protected value.
                 let fval = base64_engine::STANDARD.decode(fval.trim())?;
-                let fval = inner_decryptor.decrypt(&fval)?;
-                let fval = String::from_utf8_lossy(&fval).to_string();
-
-                crate::db::Value::protected(fval)
+                // Wipe the temporary cleartext after moving the string to protected storage.
+                let decrypted = zeroize::Zeroizing::new(inner_decryptor.decrypt(&fval)?);
+                crate::db::Value::protected(String::from_utf8_lossy(&decrypted).into_owned())
             } else {
                 crate::db::Value::unprotected(fval)
             };
@@ -286,10 +285,9 @@ impl Entry {
             let value = if field.value.protected {
                 // Space around base64 is layout, not part of the protected value.
                 let fval = base64_engine::STANDARD.decode(fval.trim())?;
-                let fval = inner_decryptor.decrypt(&fval)?;
-                let fval = String::from_utf8_lossy(&fval).to_string();
-
-                crate::db::Value::protected(fval)
+                // Wipe the temporary cleartext after moving the string to protected storage.
+                let decrypted = zeroize::Zeroizing::new(inner_decryptor.decrypt(&fval)?);
+                crate::db::Value::protected(String::from_utf8_lossy(&decrypted).into_owned())
             } else {
                 crate::db::Value::unprotected(fval)
             };

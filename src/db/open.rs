@@ -24,7 +24,8 @@ impl Database {
         key: DatabaseKey,
         limits: OpenLimits,
     ) -> Result<Database, DatabaseOpenError> {
-        let mut data = Vec::new();
+        // The caller may have recovered this file from a protected envelope.
+        let mut data = zeroize::Zeroizing::new(Vec::new());
         source.read_to_end(&mut data)?;
 
         Database::parse_with_limits(data.as_ref(), key, limits)
@@ -62,7 +63,8 @@ impl Database {
         key: DatabaseKey,
         limits: OpenLimits,
     ) -> Result<Vec<u8>, DatabaseOpenError> {
-        let mut data = Vec::new();
+        // The caller may have recovered this file from a protected envelope.
+        let mut data = zeroize::Zeroizing::new(Vec::new());
         source.read_to_end(&mut data)?;
 
         let database_version = DatabaseVersion::parse(data.as_ref())?;
